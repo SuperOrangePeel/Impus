@@ -1,0 +1,20 @@
+# 构建产物与 IDE 缓存
+build/
+.cache/
+compile_commands.json
+*.o
+*.a
+*.so
+
+# 运行时日志与本地私密配置
+logs/
+*.log
+*.local.conf
+.env
+
+# 编辑器与系统文件
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

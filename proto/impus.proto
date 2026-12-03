@@ -1,0 +1,190 @@
+// Impus 分布式实时消息推送系统 - Protocol Buffers 协议定义
+//
+// 整体数据流：Client <--WebSocket--> Comet <--gRPC--> Logic --> Kafka --> Job --gRPC--> Comet
+//
+// 服务职责：
+//   LogicService - 供 Comet 调用：Token 鉴权、路由注册、上行消息投递、房间成员管理、全局广播
+//   CometService - 供 Job 调用：向目标 Comet 节点下行推送单聊/房间/广播消息
+//   JobService   - 预留直连入口（当前生产路径通过 Kafka 双消费组异步解耦）
+
+syntax = "proto3";
+
+package impus;
+
+// 通用业务错误结构
+message ErrorInfo {
+  int32 code = 1;      // 0 表示成功，非 0 表示错误码
+  string message = 2;  // 人类可读的错误描述
+}
+
+// 统一消息模型（用于上行回执、Kafka 传输、下行推送及 MySQL 落盘）
+message ChatMessage {
+  string msg_id = 1;         // 服务端生成的全局唯一消息 ID
+  string session_id = 2;     // 会话标识（single:<min>:<max> / room:<id> / danmaku:<video>）
+  int64 msg_seq = 3;         // 会话内严格递增序号（由 Redis INCR 保证有序性）
+  int64 sender_id = 4;       // 发送方用户 ID
+  int64 timestamp_ms = 5;    // 服务端接收时间（毫秒时间戳）
+  string msg_type = 6;       // 消息类型：text / system / danmaku / broadcast
+  string content_json = 7;   // 业务消息体 JSON
+  string client_msg_id = 8;  // 客户端本地幂等 ID，用于回执匹配与去重
+}
+
+// 视频弹幕消息结构（按时间轴拉取）
+message DanmakuMessage {
+  string msg_id = 1;
+  string video_id = 2;
+  int64 timeline_ms = 3;
+  int64 sender_id = 4;
+  string content_json = 5;
+  int64 timestamp_ms = 6;
+}
+
+// 消息已读确认（ACK）请求
+message AckMessageRequest {
+  int64 user_id = 1;
+  int64 msg_seq = 2;
+  string session_id = 3;
+}
+
+message AckMessageReply {
+  ErrorInfo error = 1;
+}
+
+// ========== LogicService（Comet -> Logic）==========
+
+// WebSocket 握手阶段的 Token 校验与多端连接路由注册
+message VerifyTokenRequest {
+  string token = 1;
+  string comet_id = 2;
+  string conn_id = 3;  // 单条长连接唯一 ID，支持同账号多端同时在线
+}
+
+message VerifyTokenReply {
+  ErrorInfo error = 1;
+  int64 user_id = 2;
+}
+
+// 客户端经 Comet 上报的上行消息（支持单聊 / 聊天室 / 视频弹幕）
+message UpstreamMessageRequest {
+  int64 from_user_id = 1;
+  string client_msg_id = 2;
+  string scene = 3;             // single / chatroom / danmaku
+  int64 to_user_id = 4;         // 单聊接收方用户 ID
+  int64 group_id = 5;           // 聊天室 / 弹幕房 ID
+  string video_id = 6;          // 弹幕关联的视频 ID
+  int64 timeline_ms = 7;        // 弹幕在视频中的时间轴位置（毫秒）
+  string content_json = 8;      // 消息正文 JSON
+  string comet_id = 9;          // 来源 Comet 节点标识
+  string conn_id = 10;          // 来源连接标识
+  int64 received_time_ms = 11;  // Comet 收到帧的时间戳（毫秒）
+}
+
+message UpstreamMessageReply {
+  ErrorInfo error = 1;
+  ChatMessage message = 2;
+}
+
+// 连接断开时上报下线，精确清理该 conn_id 对应的 Redis 路由
+message UserOfflineRequest {
+  int64 user_id = 1;
+  string comet_id = 2;
+  string conn_id = 3;
+}
+
+message SimpleReply {
+  ErrorInfo error = 1;
+}
+
+// 聊天室 / 弹幕房进入与离开上报
+message RoomReportRequest {
+  int64 user_id = 1;
+  int64 room_id = 2;
+  string comet_id = 3;
+}
+
+// 管理员全局或分组广播请求
+message BroadcastRequest {
+  string scope = 1;        // all / group
+  int64 group_id = 2;
+  string content_json = 3;
+}
+
+message BroadcastReply {
+  ErrorInfo error = 1;
+  string task_id = 2;
+}
+
+// Comet <-> Logic gRPC 双向流复用封包（按 request_id 关联异步回调）
+message StreamMessage {
+  string request_id = 1;
+  oneof payload {
+    UpstreamMessageRequest upstream = 2;
+    UserOfflineRequest offline = 3;
+    RoomReportRequest room_join = 4;
+    RoomReportRequest room_leave = 5;
+  }
+}
+
+message StreamResponse {
+  string request_id = 1;
+  ErrorInfo error = 2;
+  oneof payload {
+    UpstreamMessageReply upstream_reply = 3;
+    SimpleReply simple_reply = 4;
+  }
+}
+
+service LogicService {
+  rpc VerifyToken(VerifyTokenRequest) returns (VerifyTokenReply);
+  rpc SendUpstreamMessage(UpstreamMessageRequest) returns (UpstreamMessageReply);
+  rpc UserOffline(UserOfflineRequest) returns (SimpleReply);
+  rpc ReportRoomJoin(RoomReportRequest) returns (SimpleReply);
+  rpc ReportRoomLeave(RoomReportRequest) returns (SimpleReply);
+  rpc Broadcast(BroadcastRequest) returns (BroadcastReply);
+  // 持久双向流通道：显著降低高并发单条上行 RPC 握手与调度开销
+  rpc MessageStream(stream StreamMessage) returns (stream StreamResponse);
+}
+
+// ========== JobService / CometService（Logic -> Kafka -> Job -> Comet）==========
+
+message FanoutTarget {
+  int64 user_id = 1;
+}
+
+// Kafka 下行任务与 Job -> Comet 推送载荷
+message PushToCometRequest {
+  string comet_id = 1;                // 目标 Comet ID；"persist_only" 表示离线仅落盘不推送
+  ChatMessage message = 2;
+  repeated FanoutTarget targets = 3;  // 单聊时指定目标用户；房间推送时留空由 Comet 本地查成员表
+  string scene = 4;                   // single / chatroom / danmaku
+  int64 to_user_id = 5;
+  int64 room_id = 6;
+  bool need_persist = 7;              // 仅首条分发副本置 true，避免跨多 Comet 时重复写 MySQL
+}
+
+message PushToCometReply {
+  ErrorInfo error = 1;
+}
+
+message PushStreamReply {
+  int64 received_count = 1;
+}
+
+message BroadcastTaskRequest {
+  string task_id = 1;
+  string scope = 2;
+  int64 group_id = 3;
+  string content_json = 4;
+}
+
+service JobService {
+  rpc EnqueuePushTask(PushToCometRequest) returns (SimpleReply);
+  rpc EnqueueBroadcastTask(BroadcastTaskRequest) returns (SimpleReply);
+}
+
+service CometService {
+  // 默认一元推送：逐条超时可控、失败独立重试
+  rpc PushToComet(PushToCometRequest) returns (PushToCometReply);
+  // 可选客户端流推送：超高吞吐下复用长流，内置断线自动重连
+  rpc PushStream(stream PushToCometRequest) returns (PushStreamReply);
+}
